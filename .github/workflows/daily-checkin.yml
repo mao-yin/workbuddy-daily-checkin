@@ -1,1 +1,313 @@
 
+name: WorkBuddy Daily Checkin
+
+on:
+  schedule:
+    # 北京时间 00:36 / 12:23 / 20:41
+    - cron: "36 16 * * *"
+    - cron: "23 4 * * *"
+    - cron: "41 12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Claim daily credits
+        env:
+          WORKBUDDY_ACCESS_TOKEN: ${{ secrets.WORKBUDDY_ACCESS_TOKEN }}
+          WORKBUDDY_REFRESH_TOKEN: ${{ secrets.WORKBUDDY_REFRESH_TOKEN }}
+          WORKBUDDY_UID: ${{ secrets.WORKBUDDY_UID }}
+          WORKBUDDY_DOMAIN: ${{ secrets.WORKBUDDY_DOMAIN }}
+          WORKBUDDY_ENTERPRISE_ID: ${{ secrets.WORKBUDDY_ENTERPRISE_ID }}
+        run: |
+          cat > checkin.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """WorkBuddy 每日签到积分自动领取（精简版，仅 Python 标准库）。
+
+          从 GitHub Actions Secret 读取登录态，先查询今日是否已签，未签则领取 100 积分。
+          登录态失效时尝试用 refreshToken 换取新的 accessToken 后重试。
+          绝不打印或写入 token。
+          """
+
+          from __future__ import annotations
+
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          from typing import Any
+
+          ALLOWED_API_BASES = (
+              "https://www.codebuddy.cn",
+              "https://copilot.tencent.com",
+          )
+          STATUS_PATHS = (
+              "/v2/billing/meter/checkin-activity-status",
+              "/v2/billing/meter/checkin-status",
+          )
+          CLAIM_PATH = "/v2/billing/meter/daily-checkin"
+          REFRESH_PATH = "/v2/plugin/auth/token/refresh"
+          CLIENT_VERSION = "5.8.3"
+          USER_AGENT = f"WorkBuddy/{CLIENT_VERSION}"
+          TIMEOUT_SECONDS = 20
+
+          ALREADY_CODES = {10001, "10001"}
+          ALREADY_HINTS = ("已签到", "今天已签", "今日已签", "请明天再来")
+
+          EXIT_OK = 0
+          EXIT_USAGE = 1
+          EXIT_NO_SESSION = 2
+          EXIT_NETWORK = 3
+          EXIT_BUSINESS = 4
+
+
+          class CheckinError(Exception):
+              def __init__(self, message: str, code: int) -> None:
+                  super().__init__(message)
+                  self.code = code
+
+
+          def env(name: str) -> str:
+              return (os.environ.get(name) or "").strip()
+
+
+          def is_encrypted(value: Any) -> bool:
+              return isinstance(value, str) and ("$wbEncrypted" in value or value.startswith("$wb"))
+
+
+          def clean_token(value: Any) -> str:
+              if not isinstance(value, str):
+                  return ""
+              text = value.strip().lstrip("\ufeff").strip()
+              if text.startswith('"') and text.endswith('"') and len(text) > 2:
+                  text = text[1:-1].strip()
+              return "" if is_encrypted(text) else text
+
+
+          def parse_login_secret(raw: str) -> dict[str, str]:
+              """支持整份未加密登录 JSON，或单行 accessToken / refreshToken。"""
+              text = raw.strip().lstrip("\ufeff").strip()
+              if text.startswith("{"):
+                  try:
+                      obj = json.loads(text)
+                  except json.JSONDecodeError as exc:
+                      raise CheckinError("WORKBUDDY_ACCESS_TOKEN 不是合法 JSON。", EXIT_USAGE) from exc
+                  if not isinstance(obj, dict):
+                      raise CheckinError("WORKBUDDY_ACCESS_TOKEN 结构不正确。", EXIT_USAGE)
+                  auth = obj.get("auth") if isinstance(obj.get("auth"), dict) else {}
+                  account = obj.get("account") if isinstance(obj.get("account"), dict) else {}
+                  return {
+                      "access_token": clean_token(auth.get("accessToken", obj.get("accessToken", obj.get("access_token")))),
+                      "refresh_token": clean_token(auth.get("refreshToken", obj.get("refreshToken", obj.get("refresh_token")))),
+                      "uid": str(account.get("uid", obj.get("uid", "")) or ""),
+                      "domain": str(auth.get("domain", obj.get("domain", "")) or ""),
+                  }
+              if is_encrypted(text):
+                  raise CheckinError(
+                      "登录文件是加密信封（$wbEncrypted），不能直接用于云端。请贴未加密的 accessToken / refreshToken 或整份未加密 JSON。",
+                      EXIT_USAGE,
+                  )
+              token = clean_token(text)
+              return {
+                  "access_token": token,
+                  "refresh_token": token,
+                  "uid": "",
+                  "domain": "",
+              }
+
+
+          def load_creds() -> dict[str, str]:
+              raw = env("WORKBUDDY_ACCESS_TOKEN")
+              if not raw:
+                  raise CheckinError("缺少 WORKBUDDY_ACCESS_TOKEN，请在仓库 Settings → Secrets → Actions 中配置。", EXIT_USAGE)
+              creds = parse_login_secret(raw)
+              creds["access_token"] = env("WORKBUDDY_ACCESS_TOKEN_ONLY") or creds["access_token"]
+              creds["refresh_token"] = env("WORKBUDDY_REFRESH_TOKEN") or creds["refresh_token"]
+              creds["uid"] = env("WORKBUDDY_UID") or creds["uid"]
+              creds["domain"] = env("WORKBUDDY_DOMAIN") or creds["domain"] or "www.codebuddy.cn"
+              creds["enterprise_id"] = env("WORKBUDDY_ENTERPRISE_ID")
+              if not creds["access_token"] and not creds["refresh_token"]:
+                  raise CheckinError("没有可用的 accessToken 或 refreshToken。", EXIT_USAGE)
+              return creds
+
+
+          def api_bases(domain: str) -> list[str]:
+              preferred = f"https://{domain.lower()}" if domain.lower() in ALLOWED_API_BASES else ""
+              return ([preferred] if preferred else []) + [b for b in ALLOWED_API_BASES if b != preferred]
+
+
+          def build_headers(creds: dict[str, str]) -> dict[str, str]:
+              headers = {
+                  "Authorization": f"Bearer {creds['access_token']}",
+                  "Accept": "application/json",
+                  "Content-Type": "application/json",
+                  "User-Agent": USER_AGENT,
+                  "X-IDE-Type": "WorkBuddy",
+                  "X-IDE-Name": "WorkBuddy",
+                  "X-IDE-Version": CLIENT_VERSION,
+                  "X-Requested-With": "XMLHttpRequest",
+                  "X-Product": "SaaS",
+              }
+              if creds.get("uid"):
+                  headers["X-User-Id"] = creds["uid"]
+              if creds.get("domain"):
+                  headers["X-Domain"] = creds["domain"]
+              enterprise_id = creds.get("enterprise_id")
+              if enterprise_id:
+                  headers["X-Enterprise-Id"] = enterprise_id
+                  headers["X-Tenant-Id"] = enterprise_id
+              return headers
+
+
+          def post_json(url: str, headers: dict[str, str], payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+              data = json.dumps({} if payload is None else payload).encode("utf-8")
+              req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+                      raw = resp.read().decode("utf-8", errors="replace")
+              except urllib.error.HTTPError as exc:
+                  raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+                  status = exc.code
+              except urllib.error.URLError as exc:
+                  raise CheckinError(f"网络错误：{exc.reason}", EXIT_NETWORK) from exc
+              try:
+                  body = json.loads(raw) if raw else {}
+              except json.JSONDecodeError:
+                  body = {"message": raw[:200]}
+              return status, body if isinstance(body, dict) else {"data": body}
+
+
+          def message_of(body: dict[str, Any]) -> str:
+              data = body.get("data") if isinstance(body.get("data"), dict) else {}
+              for key in ("message", "msg"):
+                  value = body.get(key) or data.get(key)
+                  if isinstance(value, str) and value.strip():
+                      return value.strip()
+              return ""
+
+
+          def already_checked_in(body: dict[str, Any]) -> bool:
+              if body.get("code") in ALREADY_CODES:
+                  return True
+              if any(hint in message_of(body) for hint in ALREADY_HINTS):
+                  return True
+              data = body.get("data") if isinstance(body.get("data"), dict) else {}
+              return data.get("today_checked_in") is True or data.get("todayCheckedIn") is True
+
+
+          def call_with_fallback(path: str, creds: dict[str, str], extra_paths: tuple[str, ...] = ()) -> dict[str, Any]:
+              headers = build_headers(creds)
+              last_body: dict[str, Any] = {}
+              for base in api_bases(creds["domain"]):
+                  for current_path in (path, *extra_paths):
+                      status, body = post_json(f"{base}{current_path}", headers)
+                      if status in (401, 403):
+                          raise CheckinError(f"登录态已失效（HTTP {status}）", EXIT_NO_SESSION)
+                      if status in (404, 405):
+                          last_body = body
+                          continue
+                      if status >= 500:
+                          last_body = body
+                          continue
+                      if status >= 400:
+                          raise CheckinError(f"接口错误 HTTP {status}：{message_of(body) or 'unknown'}", EXIT_BUSINESS)
+                      return body
+              raise CheckinError(f"签到接口暂不可用：{message_of(last_body) or '所有候选域名均无有效响应'}", EXIT_NETWORK)
+
+
+          def refresh_access_token(creds: dict[str, str]) -> str:
+              refresh = creds.get("refresh_token") or ""
+              if not refresh:
+                  raise CheckinError("没有可用于刷新的 refreshToken，请更新 WORKBUDDY_ACCESS_TOKEN。", EXIT_NO_SESSION)
+              headers = {
+                  "Accept": "application/json",
+                  "Content-Type": "application/json",
+                  "User-Agent": USER_AGENT,
+                  "X-Refresh-Token": refresh,
+                  "X-Auth-Refresh-Source": "plugin",
+                  "X-Domain": creds["domain"],
+              }
+              if creds.get("uid"):
+                  headers["X-User-Id"] = creds["uid"]
+              if creds.get("enterprise_id"):
+                  headers["X-Enterprise-Id"] = creds["enterprise_id"]
+                  headers["X-Tenant-Id"] = creds["enterprise_id"]
+              for base in api_bases(creds["domain"]):
+                  status, body = post_json(f"{base}{REFRESH_PATH}", headers)
+                  token = clean_token(body.get("accessToken") or body.get("access_token"))
+                  data = body.get("data") if isinstance(body.get("data"), dict) else {}
+                  token = token or clean_token(data.get("accessToken") or data.get("access_token"))
+                  if 200 <= status < 300 and body.get("code") in (0, 200, None) and token:
+                      return token
+              raise CheckinError("刷新登录态失败，请更新 GitHub Secret 中的 WORKBUDDY_ACCESS_TOKEN。", EXIT_NO_SESSION)
+
+
+          def emit(result: str, report: str, extra: dict[str, Any] | None = None) -> None:
+              payload = {"result": result, "report": report}
+              if extra:
+                  payload.update(extra)
+              print(json.dumps(payload, ensure_ascii=False))
+
+
+          def main() -> int:
+              try:
+                  creds = load_creds()
+                  try:
+                      status_body = call_with_fallback(STATUS_PATHS[0], creds, STATUS_PATHS[1:])
+                  except CheckinError as exc:
+                      if exc.code != EXIT_NO_SESSION:
+                          raise
+                      creds["access_token"] = refresh_access_token(creds)
+                      status_body = call_with_fallback(STATUS_PATHS[0], creds, STATUS_PATHS[1:])
+
+                  data = status_body.get("data") if isinstance(status_body.get("data"), dict) else {}
+                  if data.get("active") is False:
+                      emit("INACTIVE", "签到活动未开启，未领取积分")
+                      return EXIT_OK
+
+                  if already_checked_in(status_body):
+                      emit("ALREADY", "今日已领过，无需重复领取")
+                      return EXIT_OK
+
+                  try:
+                      claim_body = call_with_fallback(CLAIM_PATH, creds)
+                  except CheckinError as exc:
+                      if exc.code != EXIT_NO_SESSION:
+                          raise
+                      creds["access_token"] = refresh_access_token(creds)
+                      claim_body = call_with_fallback(CLAIM_PATH, creds)
+
+                  if already_checked_in(claim_body):
+                      emit("ALREADY", "今日已领过，无需重复领取")
+                      return EXIT_OK
+                  code = claim_body.get("code")
+                  if code not in (0, 200, None):
+                      raise CheckinError(f"领取失败 code={code}：{message_of(claim_body) or 'unknown'}", EXIT_BUSINESS)
+                  data = claim_body.get("data") if isinstance(claim_body.get("data"), dict) else {}
+                  if data.get("success") is False:
+                      raise CheckinError(f"领取未成功：{message_of(claim_body) or 'success=false'}", EXIT_BUSINESS)
+                  emit("CLAIMED", "成功领取今日 100 积分")
+                  return EXIT_OK
+              except CheckinError as exc:
+                  emit("ERROR", str(exc))
+                  return exc.code
+              except Exception as exc:  # noqa: BLE001
+                  emit("ERROR", f"脚本异常：{type(exc).__name__}: {exc}")
+                  return EXIT_BUSINESS
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+          python checkin.py
